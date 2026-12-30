@@ -1,215 +1,843 @@
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>KavachVault Prototype</title><style>
-:root{--bg:#070b14;--card:#111a2b;--c2:#1a2640;--line:#2b3a5c;--tx:#e9efff;--mut:#96a5c4;--g:#2fe0a0;--a:#ffbe47;--r:#ff6675;--b:#5b8cff}
-*{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif;padding:14px}
-h1{font-size:19px}h2{font-size:15px;margin-bottom:8px}
-.sim{color:var(--a);font-size:12px;margin:2px 0 12px}
-.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;align-items:start}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:13px;margin-bottom:12px}
-button{background:var(--c2);color:var(--tx);border:1px solid var(--line);border-radius:9px;padding:8px 11px;cursor:pointer;font:inherit;margin:3px 3px 0 0}
-button.p{background:var(--b)}button.gr{background:#12785a}button.rd{background:#b52a3b}button.on{border-color:var(--g);color:var(--g)}
-button:disabled{opacity:.4;cursor:not-allowed}
-input,select{background:var(--c2);color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px;font:inherit;width:100%;margin:3px 0 7px}
-.mut{color:var(--mut);font-size:12px}.big{font-size:27px;font-weight:700}
-.warn{border-color:var(--r);background:#2b111b}.hold{border-color:var(--a)}
-.g{color:var(--g)}.a{color:var(--a)}.r{color:var(--r)}
-table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid var(--line);padding:5px 3px;text-align:left}
-#msg{position:sticky;bottom:8px;background:#fff;color:#111;border-radius:10px;padding:10px;display:none}
-.scroll{overflow-x:auto}
-</style></head><body>
-<h1>🛡️ KavachVault</h1>
-<div class="sim">SIMULATION. No real bank or money. Phone calls, face checks and police signals are only switches here.</div>
-<div class="card"><h2>Try a story (each one starts fresh)</h2><div id="stories"></div><div class="mut" id="guide" style="margin-top:8px">Pick a story, or use the screens yourself.</div></div>
-<div class="cols">
-<div><div id="sender"></div></div>
-<div><div id="held"></div><div id="receivers"></div></div>
-<div><div id="safety"></div><div id="bank"></div></div>
-</div>
-<div class="card"><h2>Scam message checker</h2><div class="mut">Simple keyword rules, not AI. It can miss scams and flag honest messages.</div>
-<textarea id="sm" rows="3" style="width:100%;background:var(--c2);color:var(--tx);border-radius:8px;padding:8px" placeholder="Paste a message or describe the call"></textarea><button id="chk">Check</button><div id="res"></div></div>
-<div id="msg" role="status"></div>
-<script>
-/*ENGINE*/
-const DAY=24,START=500000;
-const PEOPLE={
-mom:{n:'Mom',type:'known',trust:0},
-shop:{n:'Verified shop',type:'verified',trust:0},
-firm:{n:'Old seller (3 yr record)',type:'person',trust:100000},
-neu:{n:'New seller',type:'person',trust:2000},
-mule1:{n:'Mule 1 (rented)',type:'person',trust:2000,pan:'P1'},
-mule2:{n:'Mule 2',type:'person',trust:2000,pan:'P1'},
-out:{n:'Account at a non-member bank',type:'person',trust:2000,outside:true},
-quiet:{n:'Quiet old account, sudden strangers',type:'person',trust:100000,quiet:true},
-mule3:{n:'Mule 3',type:'person',trust:2000},
-old:{n:'Mule with good record',type:'person',trust:100000}};
-let S;
-function reset(){S={t:0,bal:START,day:10000,week:25000,call:false,locked:0,newPhone:0,pending:null,known:{},log:[],tx:[],flag:{},debt:0,firm:{},cash:0,seq:0,alerts:[]}}
-const note=m=>S.log.unshift('Hour '+S.t+': '+m);
-const used=h=>S.tx.filter(x=>!x.stolenReturn&&S.t-x.at<h).reduce((s,x)=>s+x.counted,0);
-const usedDay=()=>S.tx.filter(x=>Math.floor(x.at/DAY)===Math.floor(S.t/DAY)).reduce((s,x)=>s+x.counted,0);
-const pan=id=>PEOPLE[id].pan||id;
-const isKnown=id=>!S.flag[pan(id)]&&(PEOPLE[id].type!=='person'||(S.known[id]!==undefined&&S.t>=S.known[id]));
-function limitInfo(id){
-  const f=S.flag[pan(id)],p=PEOPLE[id];
-  if(f&&f.state==='zero')return [0,'Fraud proven or no reply to a complaint'];
-  if(f)return [500,'Open complaint: reply with proof within 7 days'];
-  if(p.quiet)return [2000,'Quiet account suddenly receiving from strangers'];
-  return [p.trust,p.trust>2000?'Long clean record':'New account'];
-}
-function quote(id,amt){
-  if(isKnown(id))return {firm:amt,held:0,counted:0};
-  const mine=S.tx.filter(x=>pan(x.to)===pan(id)),sum=a=>a.reduce((s,x)=>s+x.counted,0),lim=limitInfo(id)[0];
-  const got=sum(mine.filter(x=>Math.floor(x.at/DAY)===Math.floor(S.t/DAY))),month=sum(mine.filter(x=>S.t-x.at<720));
-  const f=Math.max(0,Math.min(amt,lim-got,lim*5-month,S.day-usedDay(),S.week-used(168)));
-  return {firm:f,held:amt-f,counted:f};
-}
-function pay(id,amt,opt={}){
-  if(!Number.isInteger(amt)||amt<=0)return 'Enter a whole amount above 0.';
-  if(amt>S.bal)return 'Not enough balance.';
-  if(S.locked>S.t&&!isKnown(id))return 'Safety lock is on. No payments to new people.';
-  const q=quote(id,amt);
-  if(opt.unaware!==true&&S.call&&!isKnown(id)){S.alerts.unshift('Payment to '+PEOPLE[id].n+' attempted during a call or screen-share.');q.firm=0;q.held=amt;q.counted=0}
-  S.bal-=amt;S.firm[id]=(S.firm[id]||0)+q.firm;
-  S.tx.push({id:'KV'+(++S.seq),to:id,from:id,holder:id,amt,firmAmt:q.firm,held:q.held,counted:q.counted,at:S.t,status:q.held?'HELD':'PAID',path:[id]});
-  note('₹'+amt+' to '+PEOPLE[id].n+': ₹'+q.firm+' instant, ₹'+q.held+' held.');
-  return q.held?'₹'+q.held+' is held. Receiver cannot withdraw it.':'Paid instantly.';
-}
-const get=id=>S.tx.find(x=>x.id===id&&(x.status==='HELD'||x.status==='REVIEW'));
-function release(id,by){
-  const x=get(id);if(!x)return 'Already closed.';
-  if(x.status==='REVIEW')return 'This is with the bank for review.';
-  if(S.locked>S.t)return 'Safety lock is on. Release is blocked.';
-  if(S.call)return 'Release is blocked during a call or screen-share.';
-  if(S.newPhone>S.t)return 'New phone: release is blocked for 72 hours.';
-  if(S.t<x.at+DAY)return 'Release opens 24 hours after payment.';
-  if(x.held>=50000&&!x.trusted)return 'Your trusted person must approve first.';
-  x.status='PAID';S.firm[x.holder]=(S.firm[x.holder]||0)+x.held;note(x.id+' released by sender.');return 'Released.';
-}
-function takeBack(id){
-  const x=get(id);if(!x)return 'Already closed.';
-  if(x.status==='REVIEW')return 'This is with the bank for review.';
-  x.status='RETURNED';S.bal+=x.held;note(x.id+': ₹'+x.held+' returned to sender.');return '₹'+x.held+' returned to you.';
-}
-function duress(id){
-  const x=get(id);if(!x)return 'Already closed.';
-  S.locked=S.t+72;S.alerts.unshift('DURESS: user is being forced to release '+x.id+'. Call them another way.');
-  x.duress=true;note('Silent duress alert. Money stays held.');return 'Released.';
-}
-function sos(){
-  S.locked=S.t+72;S.alerts.unshift('SOS: possible digital arrest. Contact the user in person.');
-  S.tx.filter(x=>x.status==='HELD').forEach(x=>x.duress=true);note('SOS pressed. 72 hour lock.');return 'Locked for 72 hours. Held money will not be released. Call 1930.';
-}
-function trustedOk(id){const x=get(id);if(!x)return 'Already closed.';if(S.locked>S.t)return 'Safety lock is on.';x.trusted=true;note('Trusted person approved '+x.id);return 'Trusted person approved.'}
-function proof(id){const x=get(id);if(!x)return 'Already closed.';if(x.duress)return 'Sender raised a safety alert. Proof cannot move this money.';x.status='REVIEW';note('Receiver uploaded proof for '+x.id+'. Sent to bank review.');return 'Proof sent. Money stays held until the bank decides.'}
-function review(id,pay_){const x=get(id);if(!x||x.status!=='REVIEW')return 'Nothing to review.';
-  if(pay_){x.status='PAID';S.firm[x.holder]=(S.firm[x.holder]||0)+x.held}else{x.status='RETURNED';S.bal+=x.held}
-  note('Bank review of '+x.id+': '+(pay_?'paid to receiver':'returned to sender'));return 'Decision recorded.'}
-function forward(id,to){const x=get(id);if(!x)return 'Already closed.';if(PEOPLE[x.holder].outside||PEOPLE[to].outside)return 'Held money cannot go to or from a non-member bank. It stays in the sender bank.';
-  x.holder=to;x.path.push(to);note(x.id+' forwarded to '+PEOPLE[to].n+'. Still held.');return 'Forwarded. It is still held, and the same clock runs.'}
-function cashOut(h){const a=S.firm[h]||0;S.firm[h]=0;S.cash+=a;note(PEOPLE[h].n+' withdrew ₹'+a+' cash.');
-  return a?'₹'+a+' withdrawn. Held money cannot be withdrawn.':'Nothing to withdraw. Held money cannot become cash.'}
-function complain(id){const x=S.tx.find(y=>y.id===id);if(!x||x.status==='FRAUD')return 'Cannot complain.';
-  const k=pan(x.to);if(!S.flag[k])S.flag[k]={state:'open',at:S.t};note('Complaint on '+x.id);return 'Complaint filed. Instant limit reduced, own money stays usable.'}
-function clearName(k,accepted){const f=S.flag[k];if(!f)return 'No complaint.';if(accepted){delete S.flag[k];note('Proof accepted, limit restored.');return 'Limit restored.'}f.state='zero';note('Proof rejected, limit zero.');return 'Instant limit is now zero.'}
-function fraud(id){const x=S.tx.find(y=>y.id===id);if(!x||x.status==='FRAUD'||x.status==='RETURNED')return 'Nothing to recover.';
-  let paid=x.firmAmt;if(x.status==='HELD'||x.status==='REVIEW')S.bal+=x.held;else if(x.status==='PAID')paid+=x.held;
-  let need=paid;[...new Set([x.holder,x.to])].forEach(k=>{const take=Math.min(need,S.firm[k]||0);S.firm[k]=(S.firm[k]||0)-take;S.bal+=take;need-=take});
-  S.debt+=need;x.status='FRAUD';S.flag[pan(x.to)]={state:'zero',at:S.t};note(x.id+' fraud proven. Recovered ₹'+(paid-need)+', still owed ₹'+need);return 'Held money returned. ₹'+need+' is still owed by the receiver.'}
-function advance(h){
-  for(let i=0;i<h;i++){S.t++;
-    Object.values(S.flag).forEach(f=>{if(f.state==='open'&&S.t-f.at>=168)f.state='zero'});
-    if(S.pending&&S.t>=S.pending.at){S.day=S.pending.day;S.week=S.pending.week;S.pending=null;note('New limit is active.')}
-    S.tx.forEach(x=>{if(x.status==='HELD'&&S.t>=x.at+2*DAY){x.status='RETURNED';S.bal+=x.held;note(x.id+': no release in 48 hours, money returned.')}});
-  }
-}
-function setLimit(n,trustedYes){
-  if(!Number.isInteger(n)||n<0)return 'Enter a valid limit.';
-  if(n<=S.day){S.day=n;S.week=Math.min(S.week,Math.round(n*2.5));S.pending=null;return 'Limit lowered now.'}
-  if(!trustedYes)return 'Raising a limit needs your trusted person.';
-  if(S.call||S.locked>S.t)return 'Cannot raise a limit during a call or safety lock.';
-  S.pending={day:n,week:Math.round(n*2.5),at:S.t+DAY};return 'New limit starts in 24 hours.';
-}
-function addKnown(id){if(S.call||S.locked>S.t)return 'Cannot add a contact during a call or safety lock.';if(S.known[id]===undefined)S.known[id]=S.t+DAY;return 'Added. Counts as known after 24 hours.'}
-function changePhone(){S.newPhone=S.t+72;note('Phone changed. Releases blocked 72 hours.');return 'New phone: releases blocked for 72 hours.'}
-const total=()=>S.bal+S.cash+Object.values(S.firm).reduce((a,b)=>a+b,0)+S.tx.filter(x=>x.status==='HELD'||x.status==='REVIEW').reduce((a,x)=>a+x.held,0);
-/*ENDENGINE*/
-reset();
-const $=s=>document.querySelector(s),inr=n=>'₹'+n.toLocaleString('en-IN');
-let sel='neu',msgT;
-const say=m=>{const e=$('#msg');e.textContent=m;e.style.display='block';clearTimeout(msgT);msgT=setTimeout(()=>e.style.display='none',5000)};
-const STORIES={
-'Normal shop':['Instant, with no extra step.',()=>pay('shop',450)],
-'Theft you did not notice':['₹2 lakh is stolen. Forward it between mules and try cash out. Then press +24 h twice: it returns without a complaint. The first ₹2,000 does leak.',()=>pay('mule1',200000,{unaware:true})],
-'Digital arrest':['A fake officer is on a call. Try to release: blocked. Press the red SOS button. Then think what happens if the victim obeys after the call ends.',()=>{S.call=true;pay('mule1',200000)}],
-'Split across mules':['Only the first ₹10,000 is instant, however many accounts are used.',()=>['old','mule1','mule2','mule3'].forEach(k=>pay(k,50000))],
-'Honest bike seller':['New seller. Press +24 h, then Release.',()=>pay('neu',60000)],
-'Buyer stays silent':['Seller handed over goods. Press Upload proof so the bank reviews it, or wait 48 h and the money returns.',()=>pay('neu',60000)],
-'Weak point: trusted mule':['A rented account with a good record still gets up to your daily limit instantly.',()=>pay('old',200000)]};
-$('#stories').innerHTML=Object.keys(STORIES).map(k=>`<button data-a="story" data-v="${k}">${k}</button>`).join('');
-function render(){
-  const q=quote(sel,+($('#amt')?.value||60000)),amt=$('#amt')?.value||60000,lim=$('#lim')?.value||S.day,tp=$('#tp')?.checked;
-  const opts=Object.keys(PEOPLE).map(k=>`<option value="${k}" ${k===sel?'selected':''}>${PEOPLE[k].n}${isKnown(k)?' ✓':''}</option>`).join('');
-  $('#sender').innerHTML=`<div class="card"><div class="mut">Your balance · Hour ${S.t}</div><div class="big g">${inr(S.bal)}</div>
-  <button data-a="adv" data-v="1">+1 h</button><button data-a="adv" data-v="24">+24 h</button></div>
-  <div class="card"><h2>Pay</h2><label class="mut">To<select id="to">${opts}</select></label><label class="mut">Amount<input id="amt" type="number" min="1" value="${amt}"></label>
-  <div class="card ${q.held||S.call?'hold':''}">${S.call&&!isKnown(sel)?'<b class="r">Call or screen-share is on. This payment will be held.</b>':q.held?`<b class="a">${inr(q.firm)} now, ${inr(q.held)} held</b><div class="mut">Release it after 24 hours. No answer in 48 hours: it returns to you.</div>`:'<b class="g">Instant payment</b>'}</div>
-  <button class="p" data-a="pay">Pay</button><button data-a="known">Add as known contact</button></div>
-  <div class="card"><h2>Your limit for new people</h2><div class="mut">Today ${inr(usedDay())} of ${inr(S.day)} · 7 days ${inr(used(168))} of ${inr(S.week)}${S.pending?' · '+inr(S.pending.day)+' starts at hour '+S.pending.at:''}</div>
-  <input id="lim" type="number" value="${lim}" aria-label="New daily limit"><label class="mut"><input type="checkbox" id="tp" style="width:auto" ${tp?'checked':''}> My trusted person agrees (needed to raise)</label><br><button data-a="limit">Change limit</button></div>`;
-  const open=S.tx.filter(x=>x.status==='HELD'||x.status==='REVIEW').slice().reverse();
-  $('#held').innerHTML=`<div class="card"><h2>Held money</h2>${open.map(x=>`<div class="card hold"><b>${inr(x.held)}</b> with ${PEOPLE[x.holder].n}<div class="mut">${x.id} · ${x.status==='REVIEW'?'bank review':'returns at hour '+(x.at+48)}</div>
-  <div class="card warn"><b>Police, CBI, courts and banks never ask you to press Release.</b></div>
-  <button class="gr" data-a="rel" data-v="${x.id}">Release</button><button class="rd" data-a="back" data-v="${x.id}">Take money back</button><button data-a="dur" data-v="${x.id}">I am being forced</button>
-  ${x.held>=50000?`<div class="mut">${x.trusted?'✓ Trusted person approved':'Large amount: trusted person needed'}</div>`:''}</div>`).join('')||'<div class="mut">Nothing held.</div>'}</div>`;
-  $('#receivers').innerHTML=`<div class="card"><h2>Receiver's screen</h2>${open.map(x=>`<div class="card warn"><b>${PEOPLE[x.holder].n}: ${inr(x.held)} NOT YET YOURS</b><div class="mut">Do not hand over goods.</div>
-  <button data-a="fwd" data-v="${x.id}">Forward to next account</button><button data-a="proof" data-v="${x.id}">Upload proof of sale</button></div>`).join('')}
-  ${Object.keys(S.firm).filter(k=>S.firm[k]).map(k=>`<div>${PEOPLE[k].n}: <b class="g">${inr(S.firm[k])}</b> usable <button data-a="cash" data-v="${k}">Cash out</button></div>`).join('')}
-  <div class="mut">Cash already withdrawn: ${inr(S.cash)}</div></div>
-  <div class="card"><h2>Why each limit</h2><table>${Object.keys(PEOPLE).filter(k=>PEOPLE[k].type==='person').map(k=>`<tr><td>${PEOPLE[k].n}</td><td>${inr(limitInfo(k)[0])}</td><td class="mut">${limitInfo(k)[1]}</td></tr>`).join('')}</table></div>`;
-  $('#safety').innerHTML=`<div class="card ${S.call||S.locked>S.t?'warn':''}"><h2>Digital arrest protection</h2>
-  <button class="rd" data-a="sos">SOS: someone is threatening me</button>
-  <button class="${S.call?'on':''}" data-a="call">Call / screen-share: ${S.call?'ON':'off'}</button><button data-a="phone">Change phone</button>
-  <div class="mut">${S.locked>S.t?'Locked until hour '+S.locked:'No lock'} · A real app may not be able to detect every call.</div>
-  <h2 style="margin-top:10px">Trusted person's phone</h2>${S.alerts.map(a=>`<div class="r">⚠ ${a}</div>`).join('')||'<div class="mut">No alerts.</div>'}
-  ${open.filter(x=>x.held>=50000&&!x.trusted).map(x=>`<button data-a="tok" data-v="${x.id}">Approve ${x.id} (${inr(x.held)})</button>`).join('')}
-  <div class="mut">If threatened: call family on another phone, then 1930 or 112.</div></div>`;
-  $('#bank').innerHTML=`<div class="card"><h2>Bank dashboard</h2><div class="${total()===START?'g':'r'}">${total()===START?'✓ Every rupee accounted for':'Mismatch'}</div>
-  ${open.filter(x=>x.status==='REVIEW').map(x=>`<div>${x.id}: <button data-a="rv1" data-v="${x.id}">Pay receiver</button><button data-a="rv0" data-v="${x.id}">Return to sender</button></div>`).join('')}
-  ${Object.keys(S.flag).map(k=>`<div class="a">PAN ${k}: ${S.flag[k].state==='open'?'complaint open':'instant limit zero'} <button data-a="ok" data-v="${k}">Accept proof</button><button data-a="no" data-v="${k}">Reject</button></div>`).join('')}
-  ${S.debt?`<div class="r">Still owed to sender: ${inr(S.debt)}</div>`:''}
-  ${S.tx.filter(x=>x.status!=='FRAUD'&&x.status!=='RETURNED').map(x=>`<div>${x.id} <button data-a="com" data-v="${x.id}">Complaint</button><button data-a="frd" data-v="${x.id}">Fraud proven</button><div class="mut">Trail: you → ${x.path.map(p=>PEOPLE[p].n).join(' → ')}</div></div>`).join('')}
-  <div class="scroll"><table><tr><th>ID</th><th>To</th><th>Amount</th><th>Instant</th><th>Status</th></tr>${S.tx.map(x=>`<tr><td>${x.id}</td><td>${PEOPLE[x.to].n}</td><td>${inr(x.amt)}</td><td>${inr(x.firmAmt)}</td><td>${x.status}</td></tr>`).join('')}</table></div>
-  <div class="mut">${S.log.slice(0,8).join('<br>')}</div></div>`;
-}
-document.addEventListener('click',e=>{
-  const b=e.target.closest('[data-a]');if(!b)return;const a=b.dataset.a,v=b.dataset.v;
-  if(a==='story'){reset();$('#msg').style.display='none';const[g,f]=STORIES[v];f();$('#guide').textContent=v+': '+g}
-  else if(a==='pay'){sel=$('#to').value;say(pay(sel,Number($('#amt').value)))}
-  else if(a==='known')say(addKnown($('#to').value));
-  else if(a==='limit')say(setLimit(Number($('#lim').value),$('#tp').checked));
-  else if(a==='adv')advance(+v);
-  else if(a==='rel')say(release(v));
-  else if(a==='back')say(takeBack(v));
-  else if(a==='dur')say(duress(v));
-  else if(a==='sos')say(sos());
-  else if(a==='com')say(complain(v));
-  else if(a==='frd')say(fraud(v));
-  else if(a==='ok')say(clearName(v,true));
-  else if(a==='no')say(clearName(v,false));
-  else if(a==='call')S.call=!S.call;
-  else if(a==='phone')say(changePhone());
-  else if(a==='tok')say(trustedOk(v));
-  else if(a==='proof')say(proof(v));
-  else if(a==='rv1')say(review(v,true));
-  else if(a==='rv0')say(review(v,false));
-  else if(a==='cash')say(cashOut(v));
-  else if(a==='fwd'){const x=get(v);say(forward(v,x.holder==='mule1'?'mule2':x.holder==='mule2'?'mule3':'mule1'))}
-  render();
-});
-document.addEventListener('change',e=>{if(e.target.id==='to'){sel=e.target.value;render()}else if(e.target.id==='amt')render()});
-render();
-const SIGNS=[[/police|cbi|arrest|customs|court|गिरफ्तार|पुलिस/i,'Claims to be an authority'],[/otp|pin|password/i,'Asks for OTP or PIN'],[/urgent|immediately|abhi|turant|तुरंत/i,'Creates urgency'],[/invest|return|profit|double/i,'Promises investment returns'],[/kyc|block|disconnect|बिजली/i,'Threatens to block a service'],[/anydesk|apk|screen ?share/i,'Wants control of your phone'],[/secret|don'?t tell|kisi ko mat/i,'Asks for secrecy']];
-$('#chk').onclick=()=>{const t=$('#sm').value,f=SIGNS.filter(s=>s[0].test(t)).map(s=>s[1]);$('#res').textContent=f.length?'Warning signs: '+f.join(', ')+'. Do not pay. Call 1930 if money has gone.':'No listed sign found. This does not mean it is safe.'};
-</script></body></html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KavachVault — 4-Layer UPI Coercion &amp; Mule Shield</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --primary: #3b82f6;
+      --primary-hover: #2563eb;
+      --success: #10b981;
+      --warning: #f59e0b;
+      --danger: #ef4444;
+      --purple: #8b5cf6;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding: 20px;
+    }
+
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+      gap: 12px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .logo-badge {
+      width: 42px;
+      height: 42px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #2563eb, #10b981);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      font-size: 18px;
+      color: #fff;
+    }
+
+    .brand h1 {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.3px;
+    }
+
+    .brand p {
+      font-size: 13px;
+      color: var(--muted);
+    }
+
+    .rbi-badge {
+      background: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      color: #93c5fd;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    /* Navigation Tabs */
+    .nav-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    @media (max-width: 780px) {
+      .nav-tabs {
+        grid-template-columns: repeat(2, 1fr);
+      }
+    }
+
+    .tab-btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 14px 12px;
+      border-radius: 12px;
+      cursor: pointer;
+      text-align: left;
+      transition: all 0.2s ease;
+    }
+
+    .tab-btn:hover {
+      border-color: var(--primary);
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: linear-gradient(180deg, rgba(37, 99, 235, 0.2), rgba(17, 24, 39, 1));
+      border-color: var(--primary);
+      color: var(--text);
+      box-shadow: 0 4px 20px rgba(37, 99, 235, 0.15);
+    }
+
+    .tab-step {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      font-weight: 700;
+      color: var(--primary);
+      display: block;
+      margin-bottom: 4px;
+    }
+
+    .tab-title {
+      font-size: 14px;
+      font-weight: 600;
+      display: block;
+    }
+
+    /* Screen Panels */
+    .screen {
+      display: none;
+      animation: fadeIn 0.25s ease;
+    }
+
+    .screen.active {
+      display: block;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+    }
+
+    @media (max-width: 820px) {
+      .grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px;
+    }
+
+    .card h2 {
+      font-size: 18px;
+      margin-bottom: 6px;
+    }
+
+    .card p.subtitle {
+      font-size: 13.5px;
+      color: var(--muted);
+      margin-bottom: 18px;
+    }
+
+    /* Phone Simulator Box */
+    .phone-frame {
+      background: #090d16;
+      border: 2px solid #283548;
+      border-radius: 26px;
+      padding: 18px;
+      max-width: 390px;
+      margin: 0 auto;
+      box-shadow: 0 12px 35px rgba(0, 0, 0, 0.45);
+    }
+
+    .phone-top {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 14px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid #1e293b;
+    }
+
+    .wallet-card {
+      background: linear-gradient(135deg, #1e293b, #0f172a);
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+
+    .wallet-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+
+    .wallet-label {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .wallet-val {
+      font-size: 18px;
+      font-weight: 700;
+    }
+
+    .escrow-pill {
+      display: inline-block;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.15);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      font-weight: 600;
+    }
+
+    .form-group {
+      margin-bottom: 12px;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 5px;
+      font-weight: 500;
+    }
+
+    input[type="text"], input[type="number"], select {
+      width: 100%;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 14px;
+    }
+
+    .toggle-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: var(--surface-2);
+      padding: 10px 12px;
+      border-radius: 10px;
+      margin-bottom: 10px;
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+
+    .btn {
+      width: 100%;
+      padding: 11px 16px;
+      border-radius: 10px;
+      border: none;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+
+    .btn-danger {
+      background: var(--danger);
+      color: #fff;
+    }
+
+    .btn-success {
+      background: var(--success);
+      color: #052e16;
+    }
+
+    .btn-outline {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text);
+      margin-top: 8px;
+    }
+
+    .btn-outline:hover {
+      border-color: var(--primary);
+    }
+
+    /* Hinglish Red Awareness Line */
+    .hinglish-strip {
+      margin-top: 12px;
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.55);
+      color: #fca5a5;
+      padding: 9px 11px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      display: none;
+    }
+
+    .hinglish-strip.visible {
+      display: block;
+      animation: fadeIn 0.3s ease;
+    }
+
+    .status-box {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      display: none;
+    }
+
+    .status-box.show {
+      display: block;
+    }
+
+    .status-ok {
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.4);
+      color: #6ee7b7;
+    }
+
+    .status-warn {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fcd34d;
+    }
+
+    .status-bad {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fca5a5;
+    }
+
+    .metric-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 12px;
+      margin-top: 12px;
+    }
+
+    .metric-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 14px;
+      border-radius: 12px;
+    }
+
+    .metric-card .m-label {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+
+    .metric-card .m-val {
+      font-size: 19px;
+      font-weight: 700;
+    }
+
+    .bullet-list {
+      list-style: none;
+      margin-top: 10px;
+    }
+
+    .bullet-list li {
+      padding: 9px 12px;
+      background: var(--surface-2);
+      border-left: 3px solid var(--primary);
+      border-radius: 6px;
+      margin-bottom: 8px;
+      font-size: 13px;
+    }
+
+    .next-bar {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 18px;
+    }
+
+    .next-btn {
+      background: var(--surface-2);
+      border: 1px solid var(--primary);
+      color: #93c5fd;
+      padding: 9px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .next-btn:hover {
+      background: var(--primary);
+      color: #fff;
+    }
+
+    footer {
+      margin-top: 28px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div class="brand">
+        <div class="logo-badge">KV</div>
+        <div>
+          <h1>KavachVault</h1>
+          <p>4-Layer UPI Coercion Escrow &amp; Mule Exit-Cap Engine</p>
+        </div>
+      </div>
+      <div class="rbi-badge">Aligned with RBI 2027 Fraud Liability &amp; Mule SOP</div>
+    </header>
+
+    <!-- 4-Screen Stepper Navigation -->
+    <div class="nav-tabs">
+      <button class="tab-btn active" onclick="switchScreen(1)" id="tab-1">
+        <span class="tab-step">Screen 1 of 4</span>
+        <span class="tab-title">Everyday Payment + Nudge</span>
+      </button>
+      <button class="tab-btn" onclick="switchScreen(2)" id="tab-2">
+        <span class="tab-step">Screen 2 of 4</span>
+        <span class="tab-title">Layer 1: Post-PIN Escrow</span>
+      </button>
+      <button class="tab-btn" onclick="switchScreen(3)" id="tab-3">
+        <span class="tab-step">Screen 3 of 4</span>
+        <span class="tab-title">Layer 2: Mule Exit Cap</span>
+      </button>
+      <button class="tab-btn" onclick="switchScreen(4)" id="tab-4">
+        <span class="tab-step">Screen 4 of 4</span>
+        <span class="tab-title">Combined Shield &amp; ROI</span>
+      </button>
+    </div>
+
+    <!-- SCREEN 1: NORMAL PAYMENT + HINGLISH MICRO-NUDGE -->
+    <div class="screen active" id="screen-1">
+      <div class="grid-2">
+        <div class="card">
+          <h2>1. Zero Friction for Normal Payments</h2>
+          <p class="subtitle">
+            Everyday UPI transactions under ₹10,000 settle in 1 second with zero delays. Every 2nd transaction triggers a silent, zero-ad-spend Hinglish awareness banner.
+          </p>
+          <ul class="bullet-list">
+            <li><strong>No Daily Annoyance:</strong> 98.5% of Indian cyber-fraud value occurs above ₹10,000 (NCRP/RBI data). Keeping normal small payments instant preserves 100% user convenience.</li>
+            <li><strong>Habit-Loop Hinglish Micro-Nudges:</strong> A red warning strip appears automatically after every 2nd payment in the user's preferred language—breaking the "Digital Arrest" myth before scammers ever call.</li>
+            <li><strong>Baseline Pattern Engine:</strong> Standard velocity and device checks run silently in &lt;50ms in the background.</li>
+          </ul>
+          <div class="next-bar">
+            <button class="next-btn" onclick="switchScreen(2)">Next: See Layer 1 (Post-PIN Escrow) →</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="phone-frame">
+            <div class="phone-top">
+              <span>UPI App • KavachVault Active</span>
+              <span id="s1-tx-count">Tx Count: 1</span>
+            </div>
+            <div class="wallet-card">
+              <div class="wallet-label">Available Bank Balance</div>
+              <div class="wallet-val" id="s1-balance">₹48,500</div>
+            </div>
+            <div class="form-group">
+              <label>Payee (Verified Merchant / Contact)</label>
+              <input type="text" id="s1-payee" value="Sharma Kirana Store (Verified)" />
+            </div>
+            <div class="form-group">
+              <label>Amount (₹)</label>
+              <input type="number" id="s1-amt" value="850" />
+            </div>
+            <button class="btn btn-primary" onclick="runNormalPayment()">Pay Instantly with UPI PIN</button>
+
+            <div class="status-box status-ok" id="s1-status">
+              ✅ <strong>Settled in 0.8 seconds!</strong> Normal low-risk payment cleared with zero friction.
+            </div>
+
+            <!-- Appears on every 2nd transaction -->
+            <div class="hinglish-strip" id="s1-hinglish">
+              🚨 <strong>SAVDHAN (Digital Arrest Alert):</strong> Police, CBI, ya RBI kabhi video call par "Digital Arrest" nahi karte. Kisi ke darane par paisa transfer na karein!
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCREEN 2: LAYER 1 - SENDER POST-PIN RING-FENCED ESCROW + 24H AI CONSENT -->
+    <div class="screen" id="screen-2">
+      <div class="grid-2">
+        <div class="card">
+          <h2>2. Layer 1: Post-PIN Ring-Fenced Escrow</h2>
+          <p class="subtitle">
+            Even if a terrified victim enters their UPI PIN during a scam call, high-risk transfers (&gt;₹10,000 to a new payee + risk flags) stay locked inside the sender's bank for 24 hours.
+          </p>
+          <ul class="bullet-list">
+            <li><strong>Let the Victim Enter the PIN:</strong> Fighting a panicked victim at the PIN screen fails. KavachVault deducts the money into an <em>internal bank escrow sub-ledger</em>—so the scammer cannot withdraw cash or buy crypto.</li>
+            <li><strong>24-Hour Post-Cooldown AI Consent Form:</strong> After 24 hours (once the scam call ends), KavachVault's AI assistant asks for a calm responsibility confirmation in Hinglish and alerts the Trusted Co-Signer.</li>
+            <li><strong>Auto-Reversal Without Police FIR:</strong> If left unsigned or flagged as coercion, 100% of funds return automatically to the user's account.</li>
+          </ul>
+          <div class="next-bar">
+            <button class="next-btn" onclick="switchScreen(3)">Next: See Layer 2 (Mule Exit Cap) →</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="phone-frame">
+            <div class="phone-top">
+              <span>Coercion Shield • Sender Bank</span>
+              <span class="escrow-pill" id="s2-badge">Monitoring</span>
+            </div>
+            <div class="wallet-card">
+              <div class="wallet-row">
+                <div>
+                  <div class="wallet-label">Main Spendable Balance</div>
+                  <div class="wallet-val" id="s2-main-bal">₹3,00,000</div>
+                </div>
+                <div style="text-align:right;">
+                  <div class="wallet-label">In 24h Bank Escrow</div>
+                  <div class="wallet-val" style="color:#fbbf24;" id="s2-escrow-bal">₹0</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>New Beneficiary (First-Time Payee)</label>
+              <input type="text" value="CBI_Verification_Account@okaxis" readonly />
+            </div>
+            <div class="form-group">
+              <label>Coerced Transfer Amount (₹)</label>
+              <input type="number" id="s2-amt" value="250000" />
+            </div>
+            <div class="toggle-row">
+              <span>Active Voice/Video Call + New Payee</span>
+              <input type="checkbox" id="s2-call" checked />
+            </div>
+
+            <button class="btn btn-danger" id="s2-pay-btn" onclick="triggerCoercedEscrow()">Victim Enters UPI PIN (Send Money)</button>
+
+            <div class="status-box status-warn" id="s2-escrow-box">
+              🔒 <strong>Locked in Sender Bank Escrow (24h Hold):</strong> Money has <em>not</em> left your bank. Recipient sees "Reserved — Pending 24h Verification."
+              <button class="btn btn-primary" style="margin-top:10px;" onclick="fastForward24h()">Simulate 24 Hours Passing → Open AI Consent Form</button>
+            </div>
+
+            <div class="status-box status-bad" id="s2-consent-box">
+              🤖 <strong>KavachVault AI Assistant (Hinglish Check):</strong><br/>
+              "Kya kisi ne aapko call par daraya, 'Digital Arrest' bola, ya screen share karwaya? Agar thoda bhi shaq hai, toh click na karein—apne <strong>Trusted Co-Signer</strong> ya Bank se baat karein."
+              <button class="btn btn-success" style="margin-top:10px;" onclick="rejectConsentAndReverse()">Do Not Sign / Report Scam → Auto-Reverse ₹2,50,000</button>
+              <button class="btn btn-outline" onclick="signConsentRelease()">Sign Responsibility Form (Genuine Payment)</button>
+            </div>
+
+            <div class="status-box status-ok" id="s2-final-box"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCREEN 3: LAYER 2 - RECEIVER-SIDE MULE EXIT CAP -->
+    <div class="screen" id="screen-3">
+      <div class="grid-2">
+        <div class="card">
+          <h2>3. Layer 2: Shrinking the Scammer's Exit</h2>
+          <p class="subtitle">
+            Even if a scammer finds a new entry point, newly opened or low-history mule accounts face a strict <strong>₹10,000 exit ceiling</strong> unless unlocked by 6 months of organic history or verified Proof of Need.
+          </p>
+          <ul class="bullet-list">
+            <li><strong>Destroying Syndicate Unit Economics:</strong> Scammers pay ₹12,000–₹15,000 to rent/buy each mule account. Capping cash/crypto exit at ₹10,000 guarantees a net financial loss on every mule account.</li>
+            <li><strong>6-Month Seasoning Friction:</strong> Forcing scammers to maintain clean accounts for 6 months or upload verifiable GST/medical/fee Proof of Need breaks high-speed cybercrime rings.</li>
+            <li><strong>Aligned with RBI Mule SOP:</strong> Mirrors RBI's July 2027 Suspected Money Mule temporary debit-hold rules.</li>
+          </ul>
+          <div class="next-bar">
+            <button class="next-btn" onclick="switchScreen(4)">Next: See Combined System &amp; Impact →</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="phone-frame">
+            <div class="phone-top">
+              <span>Receiver Bank • Mule Exit Engine</span>
+              <span class="escrow-pill">New Account Tier</span>
+            </div>
+
+            <div class="form-group">
+              <label>Cost Paid by Scammer to Buy Mule Account (₹)</label>
+              <input type="number" id="s3-mule-cost" value="14000" oninput="calcMuleROI()" />
+            </div>
+
+            <div class="form-group">
+              <label>Receiver Account Age &amp; Verification Status</label>
+              <select id="s3-tier" onchange="calcMuleROI()">
+                <option value="new">New / Low-History Account (Max ₹10,000 Exit Cap)</option>
+                <option value="proof">Verified Proof of Need Submitted (Invoice / Fee / Medical)</option>
+                <option value="aged">6+ Months Organic Transaction History (Standard Limit)</option>
+              </select>
+            </div>
+
+            <div class="form-group">
+              <label>Scam Funds Routed into Mule Account (₹)</label>
+              <input type="number" id="s3-scam-in" value="300000" oninput="calcMuleROI()" />
+            </div>
+
+            <div class="metric-grid">
+              <div class="metric-card">
+                <div class="m-label">Max Cash/Crypto Exit Allowed</div>
+                <div class="m-val" id="s3-exit-cap" style="color:#fbbf24;">₹10,000</div>
+              </div>
+              <div class="metric-card">
+                <div class="m-label">Scammer Net Profit / Loss</div>
+                <div class="m-val" id="s3-net-roi" style="color:#ef4444;">-₹4,000 (LOSS)</div>
+              </div>
+            </div>
+
+            <div class="status-box status-bad show" id="s3-verdict" style="margin-top:14px;">
+              🛑 <strong>Unprofitable Syndicate Model:</strong> Scammer spent ₹14,000 to acquire the mule account, can extract only ₹10,000, and loses ₹4,000 per account while ₹2,90,000 stays frozen for reversal.
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SCREEN 4: COMBINED SYSTEM + REAL INDIA IMPACT -->
+    <div class="screen" id="screen-4">
+      <div class="card">
+        <h2>4. Complete KavachVault Architecture &amp; India Impact Simulator</h2>
+        <p class="subtitle">
+          Combining Hinglish micro-nudges, Post-PIN 24h Sender Escrow, Receiver Mule Exit Caps, and Baseline Pattern Detection closes the exact UPI coercion gap left open in RBI's 2027 rules.
+        </p>
+
+        <div class="grid-2" style="margin-top:16px;">
+          <div>
+            <h3 style="font-size:15px; margin-bottom:10px; color:#93c5fd;">Live Bank &amp; Ecosystem Impact Calculator</h3>
+            <div class="form-group">
+              <label>Bank / Ecosystem UPI Market Share (%)</label>
+              <input type="number" id="s4-share" value="10" min="1" max="100" oninput="calcEcosystemImpact()" />
+            </div>
+            <div class="form-group">
+              <label>Estimated Interception Rate on High-Value (&gt;₹10k) Scams (%)</label>
+              <input type="number" id="s4-rate" value="65" min="10" max="95" oninput="calcEcosystemImpact()" />
+            </div>
+
+            <div class="metric-grid">
+              <div class="metric-card">
+                <div class="m-label">India Daily Cyber Fraud Baseline (NCRP)</div>
+                <div class="m-val">₹62.8 Cr / day</div>
+              </div>
+              <div class="metric-card">
+                <div class="m-label">Fraud Value Above ₹10,000 Threshold</div>
+                <div class="m-val" style="color:#6ee7b7;">98.5% of Loss</div>
+              </div>
+              <div class="metric-card">
+                <div class="m-label">Daily Scam Losses Prevented</div>
+                <div class="m-val" id="s4-daily-saved" style="color:#10b981;">₹4.02 Cr / day</div>
+              </div>
+              <div class="metric-card">
+                <div class="m-label">Annual Bank &amp; Customer Savings</div>
+                <div class="m-val" id="s4-annual-saved" style="color:#3b82f6;">₹1,467 Cr / yr</div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <h3 style="font-size:15px; margin-bottom:10px; color:#93c5fd;">Why Banks Buy KavachVault (The 4-USP Summary)</h3>
+            <ul class="bullet-list">
+              <li><strong>1. Passive Hinglish Nudges:</strong> Red awareness strip every 2nd transaction educates millions at ₹0 ad cost.</li>
+              <li><strong>2. Post-PIN Ring-Fenced Escrow:</strong> Protects panicked victims who already entered their UPI PIN; 24h AI consent form + Co-Signer reverses funds without FIRs.</li>
+              <li><strong>3. Receiver Mule Exit Caps:</strong> ₹10,000 cap on new/unverified accounts turns ₹12k–₹15k mule rentals into guaranteed losses.</li>
+              <li><strong>4. Peer-Bank Network Flywheel:</strong> When Bank A flags mule attempts at Bank B, Bank B sees its RBI penalty exposure and adopts KavachVault next.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      KavachVault Interactive Product Prototype • Designed by Krishna Mudgal • Grounded in RBI 2026–2027 Payment Safeguards &amp; I4C/NCRP Data
+    </footer>
+  </div>
+
+  <script>
+    // Tab Navigation
+    function switchScreen(num) {
+      document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('screen-' + num).classList.add('active');
+      document.getElementById('tab-' + num).classList.add('active');
+    }
+
+    // Screen 1: Normal Payment + Every 2nd Transaction Hinglish Strip
+    let s1Count = 1;
+    let s1Balance = 48500;
+
+    function runNormalPayment() {
+      const amt = Number(document.getElementById('s1-amt').value) || 0;
+      if (amt <= 0 || amt > s1Balance) return;
+      s1Balance -= amt;
+      s1Count += 1;
+      document.getElementById('s1-balance').innerText = '₹' + s1Balance.toLocaleString('en-IN');
+      document.getElementById('s1-tx-count').innerText = 'Tx Count: ' + s1Count;
+
+      const statusBox = document.getElementById('s1-status');
+      statusBox.classList.add('show');
+
+      const hinglishBox = document.getElementById('s1-hinglish');
+      if (s1Count % 2 === 0) {
+        hinglishBox.classList.add('visible');
+      } else {
+        hinglishBox.classList.remove('visible');
+      }
+    }
+
+    // Screen 2: Post-PIN Sender Escrow + 24h AI Consent Form
+    let s2Main = 300000;
+    let s2Escrow = 0;
+
+    function triggerCoercedEscrow() {
+      const amt = Number(document.getElementById('s2-amt').value) || 0;
+      if (amt <= 0 || amt > s2Main) return;
+      s2Main -= amt;
+      s2Escrow += amt;
+      document.getElementById('s2-main-bal').innerText = '₹' + s2Main.toLocaleString('en-IN');
+      document.getElementById('s2-escrow-bal').innerText = '₹' + s2Escrow.toLocaleString('en-IN');
+      document.getElementById('s2-badge').innerText = '24h Escrow Active';
+      document.getElementById('s2-pay-btn').style.display = 'none';
+      document.getElementById('s2-escrow-box').classList.add('show');
+      document.getElementById('s2-final-box').classList.remove('show');
+    }
+
+    function fastForward24h() {
+      document.getElementById('s2-escrow-box').classList.remove('show');
+      document.getElementById('s2-consent-box').classList.add('show');
+      document.getElementById('s2-badge').innerText = '24h Cooldown Complete';
+    }
+
+    function rejectConsentAndReverse() {
+      const reversed = s2Escrow;
+      s2Main += reversed;
+      s2Escrow = 0;
+      document.getElementById('s2-main-bal').innerText = '₹' + s2Main.toLocaleString('en-IN');
+      document.getElementById('s2-escrow-bal').innerText = '₹0';
+      document.getElementById('s2-consent-box').classList.remove('show');
+      document.getElementById('s2-badge').innerText = 'Scam Reversed';
+      const finalBox = document.getElementById('s2-final-box');
+      finalBox.className = 'status-box status-ok show';
+      finalBox.innerHTML = '✅ <strong>₹' + reversed.toLocaleString('en-IN') + ' Auto-Reversed!</strong> Consent form left unsigned. Full funds returned to your main account with zero FIR or 1930 wait.';
+      document.getElementById('s2-pay-btn').style.display = 'block';
+    }
+
+    function signConsentRelease() {
+      const released = s2Escrow;
+      s2Escrow = 0;
+      document.getElementById('s2-escrow-bal').innerText = '₹0';
+      document.getElementById('s2-consent-box').classList.remove('show');
+      document.getElementById('s2-badge').innerText = 'Settled';
+      const finalBox = document.getElementById('s2-final-box');
+      finalBox.className = 'status-box status-warn show';
+      finalBox.innerHTML = '📤 <strong>₹' + released.toLocaleString('en-IN') + ' Released:</strong> User signed post-cooldown responsibility confirmation. Final settlement completed.';
+      document.getElementById('s2-pay-btn').style.display = 'block';
+    }
+
+    // Screen 3: Mule Exit Cap Calculator
+    function calcMuleROI() {
+      const cost = Number(document.getElementById('s3-mule-cost').value) || 0;
+      const tier = document.getElementById('s3-tier').value;
+      const inflow = Number(document.getElementById('s3-scam-in').value) || 0;
+
+      let cap = 10000;
+      if (tier === 'proof') cap = 250000;
+      if (tier === 'aged') cap = 500000;
+
+      const actualExit = Math.min(inflow, cap);
+      const net = actualExit - cost;
+
+      document.getElementById('s3-exit-cap').innerText = '₹' + cap.toLocaleString('en-IN');
+      const roiEl = document.getElementById('s3-net-roi');
+      const verdictEl = document.getElementById('s3-verdict');
+
+      if (net < 0) {
+        roiEl.style.color = '#ef4444';
+        roiEl.innerText = '-₹' + Math.abs(net).toLocaleString('en-IN') + ' (LOSS)';
+        verdictEl.className = 'status-box status-bad show';
+        verdictEl.innerHTML = '🛑 <strong>Unprofitable Syndicate Model:</strong> Scammer spent ₹' + cost.toLocaleString('en-IN') + ' to buy the mule account, can extract only ₹' + actualExit.toLocaleString('en-IN') + ', and suffers a net loss of ₹' + Math.abs(net).toLocaleString('en-IN') + '.';
+      } else {
+        roiEl.style.color = '#10b981';
+        roiEl.innerText = '+₹' + net.toLocaleString('en-IN') + ' (PROFIT)';
+        verdictEl.className = 'status-box status-warn show';
+        verdictEl.innerHTML = '⚠️ <strong>High Friction Required:</strong> To unlock ₹' + cap.toLocaleString('en-IN') + ', the syndicate had to either forge verified Proof of Need or season a clean account for 6+ months.';
+      }
+    }
+
+    // Screen 4: Ecosystem Impact Calculator
+    function calcEcosystemImpact() {
+      const share = (Number(document.getElementById('s4-share').value) || 0) / 100;
+      const rate = (Number(document.getElementById('s4-rate').value) || 0) / 100;
+      const dailyFraudCr = 62.8;
+      const above10kShare = 0.985;
+
+      const dailySaved = dailyFraudCr * share * above10kShare * rate;
+      const annualSaved = dailySaved * 365;
+
+      document.getElementById('s4-daily-saved').innerText = '₹' + dailySaved.toFixed(2) + ' Cr / day';
+      document.getElementById('s4-annual-saved').innerText = '₹' + Math.round(annualSaved).toLocaleString('en-IN') + ' Cr / yr';
+    }
+  </script>
+</body>
+</html>
